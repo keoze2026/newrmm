@@ -148,6 +148,11 @@ export function joinLink(code: string): string {
   return `${window.location.origin}/join?code=${code}`
 }
 
+/** URL for a machine's own window (opened by the console's Connect button). */
+export function viewerWindowUrl(code: string): string {
+  return `${window.location.origin}/viewer?code=${encodeURIComponent(code)}`
+}
+
 /** The operator socket's URL. The login token is NOT in it: URLs are written
  * to the reverse proxy's access log, so the token is sent as the socket's
  * first message instead (operatorAuthMessage). */
