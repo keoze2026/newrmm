@@ -45,6 +45,21 @@ on a Windows, macOS and Linux runner. Both workflows were green on build 83
 
 ## What works, and how it was verified
 
+- **Each machine opens in its OWN browser window (2026-12-02, Sir's request via the boss). Console-only, branch `console-own-window` off the live baseline tagged `known-good-2026-12-02` (`c0b1de3`). NOT deployed - waiting for Hans to choose when.**
+  *The ask:* clicking Connect opens the machine's remote screen in its own window instead of inside the console page; each machine gets its own window.
+  *Why it was not a one-liner (recorded so it is not re-litigated):* the console had **no viewer URL/router** (the viewer was a modal toggled by `viewerOpen` state, `App.tsx`), and it kept **one operator socket at a time for the selected machine** (`App.tsx` "One live stream at a time") which the modal reused. A second window on the same machine would have been a **second operator socket**; the relay allows one operator and the newest wins (`relay/app/services/hub.py detach_operator`, status entry on the reconnect identity check), so the two would have ping-ponged every 6s (the `stream.ts` no-BYTES watchdog). The token is in `sessionStorage` (`api.ts`), which is per-window, so a new window is not automatically logged in.
+  *What was built (Hans's decided design - Option 2, no preview stream):*
+  - New route `/viewer?code=CODE` renders a standalone `MachineWindow` page (`console/src/pages/MachineWindow.tsx`) that **reuses the existing `Viewer`, `stream.ts` and input handling unchanged**. It is checked before the login gate.
+  - The console list **no longer opens any operator socket** (removed the preview-stream effect in `App.tsx`). One socket per machine, in its window, never two. The list still shows name, status and the online dot as before.
+  - Connect calls `window.open('/viewer?code=…','rmm-viewer-<code>', popup)`. A machine already open is brought to front (`focus()`), never a second window or socket. Popup blocked -> clear "allow pop-ups" message.
+  - Login: the console keeps its own login; it sends the token + session to each window it opens via **postMessage**, same-origin and only to the window it opened (`App.tsx` message handler <-> `MachineWindow` ready handshake). A `/viewer` window opened any other way (no opener) shows "Open machines from the console". The window gets the **session object only via postMessage** - it never fetches it - so a correct title + an open socket proves the handshake.
+  - Closing a window tears its socket down cleanly (`pagehide`). The console list keeps polling and stays correct. Window title = machine name. Auto-refresh of the console is held while any window is open (so the handle map that prevents a 2nd window survives).
+  - Chat moved into the window: `Viewer` gained a Chat panel reusing the existing `ChatTab` over the one socket (Terminal/Files were already Viewer-only); the list's Chat tab is now a launcher like Terminal/Files already were.
+  *Verified on Kali only, no real machine touched:* `tsc -b` clean; real `vite build` clean (50 modules); a stubbed-backend + fake-WebSocket Playwright run (`scratchpad/win_test.py`) - 20/20 checks: list opens 0 sockets; 3 machines -> 3 windows -> 3 sockets (one each) live at once, each titled with its machine name; re-Connect brings to front with no 2nd window/socket; closing one leaves the others streaming; blocked-popup message; no-opener message. Per the rules, no session/preview/socket was opened on any of Sir's machines.
+  *Scope proof:* `git diff` touches only `console/src/{App.tsx,components/DetailPanel.tsx,components/Viewer.tsx,lib/api.ts,pages/MachineWindow.tsx}` - nothing outside `console/`.
+  *Deploy (Hans's call, from `infra/` on the server):* `git fetch && git checkout console-own-window && docker compose -f docker-compose.yml -f docker-compose.tls.yml build console && docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d console`
+  *Rollback to the live baseline:* `git checkout known-good-2026-12-02 && docker compose -f docker-compose.yml -f docker-compose.tls.yml build console && docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d console`
+
 | Capability | Verified by |
 | --- | --- |
 | Operator login, Argon2 hashing, JWT bearer tokens | `relay/tests/test_auth.py`, Appendix A A.1 |
