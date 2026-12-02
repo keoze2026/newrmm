@@ -1,6 +1,5 @@
 import TabStrip, { type TabKey } from './TabStrip'
 import SessionTab from './tabs/SessionTab'
-import ChatTab from './tabs/ChatTab'
 import {
   HistoryTab,
   LaunchTab,
@@ -10,31 +9,27 @@ import {
   SystemInfoTab,
 } from './tabs/OtherTabs'
 import type { Session } from '../lib/api'
-import type { FrameSource, SessionStream } from '../lib/stream'
 
-/** Column 4 (Appendix A.2, A.4-A.6). */
+/** Column 4 (Appendix A.2, A.4-A.6).
+ *
+ *  The list holds no live stream (that lives in each machine's own window), so
+ *  the preview and the stream-driven tools (Terminal, Files, Chat) are all
+ *  launchers that open the machine's window - consistent with how Terminal and
+ *  Files already worked. */
 export default function DetailPanel({
   session,
   tab,
   onTab,
   onRename,
   onJoin,
-  previewBitmap,
-  previewSeq,
   editRequest,
-  stream,
-  guestConnected,
 }: {
   session: Session | null
   tab: TabKey
   onTab: (key: TabKey) => void
   onRename: (name: string) => Promise<void>
   onJoin: () => void
-  previewBitmap: FrameSource | null
-  previewSeq: number
   editRequest: number
-  stream: SessionStream | null
-  guestConnected: boolean
 }) {
   if (!session) {
     return (
@@ -53,8 +48,8 @@ export default function DetailPanel({
             session={session}
             onRename={onRename}
             onJoin={onJoin}
-            previewBitmap={previewBitmap}
-            previewSeq={previewSeq}
+            previewBitmap={null}
+            previewSeq={0}
             editRequest={editRequest}
           />
         )}
@@ -86,7 +81,12 @@ export default function DetailPanel({
           />
         )}
         {tab === 'chat' && (
-          <ChatTab session={session} stream={stream} guestConnected={guestConnected} />
+          <LaunchTab
+            title="Chat"
+            session={session}
+            onJoin={onJoin}
+            description="Chat with the person at the computer inside the machine's window."
+          />
         )}
         {tab === 'tools' && (
           <NotImplementedTab

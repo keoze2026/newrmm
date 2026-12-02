@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   AnnotateIcon,
+  ChatIcon,
   ClearIcon,
   ClipboardIcon,
   ClipboardPullIcon,
@@ -19,6 +20,7 @@ import {
 } from './icons'
 import FilesPanel from './viewer/FilesPanel'
 import TerminalPanel from './viewer/TerminalPanel'
+import ChatTab from './tabs/ChatTab'
 import type { Session } from '../lib/api'
 import type { FrameSource, SessionStream, StreamState } from '../lib/stream'
 
@@ -56,7 +58,7 @@ export default function Viewer({
   const [zoom, setZoom] = useState(1)
   const [annotating, setAnnotating] = useState(false)
   const [blanked, setBlanked] = useState(false)
-  const [panel, setPanel] = useState<'none' | 'terminal' | 'files'>('none')
+  const [panel, setPanel] = useState<'none' | 'terminal' | 'files' | 'chat'>('none')
   const [monitorMenu, setMonitorMenu] = useState(false)
   const [monitor, setMonitor] = useState(0)
   const [notice, setNotice] = useState<string | null>(null)
@@ -397,6 +399,14 @@ export default function Viewer({
           >
             <FilesIcon width={16} height={16} />
           </button>
+          <button
+            type="button"
+            onClick={() => setPanel(panel === 'chat' ? 'none' : 'chat')}
+            className={`${tool} ${panel === 'chat' ? toolActive : ''}`}
+            title="Chat"
+          >
+            <ChatIcon width={16} height={16} />
+          </button>
           <button type="button" onClick={screenshot} className={tool} title="Screenshot">
             <ScreenshotIcon width={16} height={16} />
           </button>
@@ -562,8 +572,12 @@ export default function Viewer({
           >
             {panel === 'terminal' ? (
               <TerminalPanel stream={stream} />
-            ) : (
+            ) : panel === 'files' ? (
               <FilesPanel stream={stream} />
+            ) : (
+              <div className="min-h-0 flex-1 overflow-hidden rounded-xl bg-white text-navy">
+                <ChatTab session={session} stream={stream} guestConnected={state.guestConnected} />
+              </div>
             )}
           </aside>
         )}
