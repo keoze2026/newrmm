@@ -68,6 +68,12 @@ class SessionChannel:
     # Diagnostic counters (temporary) to pinpoint where frame delivery stalls.
     frames_read: int = 0
     frames_sent: int = 0
+    # When a tile frame is dropped (overwritten before the sender could send
+    # it), the next delivered frame may be applied on a stale backing canvas,
+    # producing the "patchy screen" artifact.  Setting this flag asks the agent
+    # for a full keyframe so the picture is repaired on the very next send.
+    need_keyframe: bool = False
+    code: str = ""
 
 
 class Hub:
@@ -147,7 +153,9 @@ class Hub:
     # ------------------------------------------------------------- channels
 
     def channel(self, code: str) -> SessionChannel:
-        return self._channels.setdefault(code, SessionChannel())
+        ch = self._channels.setdefault(code, SessionChannel())
+        ch.code = code
+        return ch
 
     def drop(self, code: str) -> None:
         channel = self._channels.get(code)
@@ -161,12 +169,18 @@ class Hub:
 
     # --------------------------------------------------- newest-frame delivery
 
+    # Wire-format type byte (must match agent/rmm_agent/tiles.py).
+    _TILE_FRAME = 0x01
+
     def _queue_frame(self, channel: "SessionChannel", payload: bytes) -> None:
         """Drop a frame into the operator's one slot, replacing any older unsent
         frame, and wake the sender. Returns at once - never awaits the operator
         socket - so the guest read path can never be backpressured by a slow
         operator (the 1011 keepalive cause). Older frames are intentionally
         dropped: a slow viewer gets the newest picture, not a backlog."""
+        old = channel.latest_frame
+        if old is not None and len(old) > 0 and old[0] == self._TILE_FRAME:
+            channel.need_keyframe = True
         channel.latest_frame = payload
         channel.frames_read += 1
         if channel.frames_read % 100 == 0:
@@ -193,6 +207,14 @@ class Hub:
                 await self._send_operator(channel, lambda s, f=frame: s.send_bytes(f))
                 dt = asyncio.get_running_loop().time() - t0
                 channel.frames_sent += 1
+                if channel.need_keyframe and channel.code:
+                    channel.need_keyframe = False
+                    try:
+                        await self.to_guest_json(
+                            channel.code, {"type": "keyframe"}
+                        )
+                    except Exception:
+                        pass
                 if dt > 1.0:
                     log.warning("DIAG operator send took %.1fs (read=%d sent=%d)",
                                 dt, channel.frames_read, channel.frames_sent)

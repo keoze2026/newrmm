@@ -88,27 +88,29 @@ export class FrameAssembler {
     }
 
     let offset = 7
-    const decoded: { x: number; y: number; bitmap: ImageBitmap }[] = []
+    const tiles: { x: number; y: number; jpeg: ArrayBuffer }[] = []
     for (let i = 0; i < count; i++) {
       if (offset + 12 > buffer.byteLength) break
       const x = view.getUint16(offset, true)
       const y = view.getUint16(offset + 2, true)
-      const w = view.getUint16(offset + 4, true)
-      const h = view.getUint16(offset + 6, true)
+      const _w = view.getUint16(offset + 4, true)
+      const _h = view.getUint16(offset + 6, true)
       const length = view.getUint32(offset + 8, true)
       offset += 12
       if (offset + length > buffer.byteLength) break
-
-      const jpeg = buffer.slice(offset, offset + length)
+      tiles.push({ x, y, jpeg: buffer.slice(offset, offset + length) })
       offset += length
-      try {
-        const bitmap = await createImageBitmap(new Blob([jpeg], { type: 'image/jpeg' }))
-        decoded.push({ x, y, bitmap })
-      } catch {
-        // A damaged tile is dropped; the next keyframe repairs that region.
-      }
-      void w
-      void h
+      void _w
+      void _h
+    }
+
+    const decoded: { x: number; y: number; bitmap: ImageBitmap }[] = []
+    const results = await Promise.allSettled(
+      tiles.map((t) => createImageBitmap(new Blob([t.jpeg], { type: 'image/jpeg' })))
+    )
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i]
+      if (r.status === 'fulfilled') decoded.push({ x: tiles[i].x, y: tiles[i].y, bitmap: r.value })
     }
 
     for (const tile of decoded) {
