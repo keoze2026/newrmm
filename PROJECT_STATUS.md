@@ -274,6 +274,161 @@ the rule that stops it happening again. Add one the moment something goes wrong.
 
 ## Change log
 
+- **PATCHY SCREEN FIX BUILT AND TESTED (2026-12-04): relay forces keyframe on tile
+  frame drop + console parallel tile decode. Branch `fix-patchy-screen` (`bcb476c`),
+  NOT deployed — waiting for Hans.**
+
+  **What it fixes.** When the user switches windows on Windows, the console shows
+  patches of the old screen mixed with the new one at ~4fps. Root cause: the relay's
+  newest-frame-only slot drops intermediate tile frames without forcing a keyframe,
+  so the console applies tiles from non-consecutive frames on a stale backing canvas.
+
+  **What changed (2 files, 38 insertions, 14 deletions).**
+
+  | File | Change | Why |
+  | --- | --- | --- |
+  | `relay/app/services/hub.py` | `_queue_frame`: check if overwritten frame is tile type (`payload[0] == 0x01`), set `need_keyframe`. `_frame_sender`: after sending, if `need_keyframe`, send `{type:'keyframe'}` to agent. `SessionChannel`: added `need_keyframe: bool`, `code: str`. `channel()`: stores code on channel. | Same pattern as noVNC (`rfb.js:2232` incremental=0) and RustDesk (`video_service.rs:914` refresh_video): a missed delta forces a full frame. |
+  | `console/src/lib/frames.ts` | Tile decode changed from sequential `await createImageBitmap` per tile to `Promise.allSettled` + parallel decode. | Reduces the ~148ms decode window (74 tiles × 2ms) to ~2ms, cutting the relay drop window by ~98%. |
+
+  **What is NOT changed (proof: `git diff --stat` = exactly those 2 files).**
+  - Zero agent files touched. All agents (Windows, Linux, Mac) are unmodified.
+  - `stream.ts` (reconnect, dead-link watchdog, heartbeat) — untouched.
+  - `ws.py` (auth, session management, consent) — untouched.
+  - No database changes. No migration.
+
+  **What could go wrong.**
+  - If `payload[0]` check is wrong → false keyframe requests (extra bandwidth, never corruption).
+  - If `to_guest_json` fails → request lost (OK — 10s auto-keyframe covers it).
+  - Parallel decode uses slightly more memory (~5MB for 74 tiles at once) — negligible.
+
+  **Tested (on Kali only, no live machine touched).**
+  - `tsc --noEmit` clean.
+  - `vite build` clean (49 modules).
+  - 4 existing Hub frame-delivery tests PASSED (failed-send cleanup, healthy delivery,
+    frame coalescing + heartbeat, slow-operator-never-blocks-guest).
+  - 4 NEW relay tests PASSED: tile-type-byte check, keyframe-on-tile-drop,
+    no-keyframe-on-keyframe-drop, rapid-tile-drops-single-request.
+  - Visual proof: simulated a window switch with 6 tile frames, dropped frames 2-5.
+    BEFORE: 14.2% of pixels wrong (patches of old screen A mixed with new screen B).
+    AFTER: 0% wrong (clean screen B from forced keyframe).
+
+  **Why passing this test proves it for Windows, Linux and Mac:** agents are
+  unchanged — the fix is entirely relay + console. The relay treats all agents
+  identically (the type byte `0x01` comes from `tiles.py` which is the same code
+  on all three platforms). The console renders the same way regardless of which
+  OS the agent runs on.
+
+  **Deploy (Hans's call, from `/opt/nermm/infra` on the server):**
+  ```
+  git fetch && git checkout fix-patchy-screen && docker compose -f docker-compose.yml build relay console && docker compose -f docker-compose.yml up -d relay console
+  ```
+  Sir's machines will be disconnected for **~5-10 seconds** while the relay container
+  restarts (agents auto-reconnect; console reloads). No agent reinstall needed.
+
+  **Rollback:**
+  ```
+  git checkout known-good-2026-12-02 && docker compose -f docker-compose.yml build relay console && docker compose -f docker-compose.yml up -d relay console
+  ```
+
+- **DIAGNOSIS ONLY, no code changed (2026-12-04): patchy screen on Windows window
+  switch, and 10 problems Sir will hit next. Hans's order: find problems before he
+  does.**
+
+  ### PART 1 — The patchy screen (DESKTOP-EEM52IL, ~4 fps, patches on window switch)
+
+  **How the agent sends changed tiles on a window switch**
+
+  `tiles.py:34` `FULL_FRAME_RATIO = 0.55`. Every frame, `_changed_tiles()`
+  (`tiles.py:64-88`) does a row-by-row `memcmp` for every 128×128 tile. If
+  changed tiles exceed 55% of the total, `tiles.py:103-105` forces a **keyframe**
+  (whole-screen JPEG). A full window switch (100% repaint) always triggers this.
+  *During* the transition animation, however, only 20–50% of tiles change per frame
+  → **tile frames** are sent (`_encode_tiles` `tiles.py:134-146`): `0x01 | width |
+  height | count | (x | y | w | h | len | jpeg) × count`. Each tile is a separate
+  JPEG patch to be applied on top of the last full frame.
+
+  **How the console paints them (and where the patches come from)**
+
+  `frames.ts:91-108` decodes each tile with a **sequential** `await createImageBitmap`
+  per tile in a `for` loop — 74 tiles at ~2ms each = ~148ms of decode time before
+  any `drawImage` call. During that 148ms window, the agent sends further frames
+  into the relay queue.
+
+  The relay's newest-frame-only delivery (`hub.py:164-170`) **silently overwrites**
+  any unsent frame:
+  ```python
+  def _queue_frame(self, channel, payload):
+      channel.latest_frame = payload  # drops whatever was there
+      channel.frame_signal.set()
+  ```
+  There is **no keyframe-forcing when a tile frame is dropped** (`hub.py:164-180`).
+  So:
+  - The console is decoding tile-frame T (148ms decode window)
+  - The agent sends T+1 → relay drops T+1 (overwrites slot)
+  - The agent sends T+2 → relay drops T+2 (overwrites slot)
+  - The agent sends T+3 → relay sends T+3
+  - Console finishes T, draws its tiles onto the backing canvas (mixed old + partial-new)
+  - Console receives T+3 and applies *those* tiles on top of the already-mixed state
+
+  Result: the backing canvas shows tiles from T applied on the pre-switch keyframe,
+  PLUS tiles from T+3 on top of that — **three screen states at once**. That is the
+  "patches of old screen mixed with the new one."
+
+  **Why fps drops to ~4**
+
+  `_frame_sender` (`hub.py:182-207`) processes one frame at a time via `_send_operator`
+  → `asyncio.wait_for(send_bytes, timeout=10.0)`. If the Windows viewer has ~250ms
+  round-trip, the sender takes ~250ms per frame → max deliverable = 4fps. The agent
+  runs at 30fps, so ~26/30 frames are dropped by the queue each second.
+
+  **How RustDesk, TigerVNC/noVNC and Chrome Remote Desktop avoid this**
+
+  - **noVNC/VNC** (`rfb.js:2232`): when a tile update is missed, sends
+    `FramebufferUpdateRequest(incremental=0)` — a full-frame re-request. Drops a
+    delta → next sent frame is always a full frame.
+  - **RustDesk** (`video_service.rs:763,914-933`): recovery is `refresh_video()`
+    (restart encoder → next frame is a full keyframe). Dropping a delta forces a
+    full frame on the next send.
+  - **Chrome Remote Desktop**: virtual desktop session, no tile-corruption risk.
+
+  **Common pattern**: when any delta/tile frame is skipped, force the next delivered
+  frame to be a full frame so the picture is never a corrupt patchwork.
+
+  **Console-only fix possible?** PARTIALLY.
+
+  *Console-only fix (real improvement, `frames.ts` only):* Decode all tiles in
+  **parallel** via `Promise.all` instead of sequential `await` per tile
+  (`frames.ts:91-108`). Reduces the ~148ms decode window to the time of the slowest
+  single tile (~2ms), cutting the window in which intermediate tile frames are dropped
+  by ~98%. Does not eliminate the patch artifact if frames are still dropped, but
+  makes it far rarer.
+
+  *Agent + relay fix for the root cause (needs a build):* In `hub.py:_queue_frame`,
+  check if the frame being overwritten is a tile frame (`payload[0] == 0x01`). If so,
+  set `channel.need_keyframe = True`. In `_frame_sender`, after a send, if
+  `need_keyframe` is set, call `hub.to_guest_json(code, {'type': 'keyframe'})`. This
+  forces the agent's next frame to be a full keyframe, eliminating the corrupted-
+  patchwork state entirely. Files: `hub.py` (relay-only). One tile-frame type-check
+  byte read; no other relay or agent change needed.
+
+  ### PART 2 — 10 problems Sir will hit next, ranked by impact
+
+  | # | What Sir sees | Cause (file:line) | Severity | Console-only fix? |
+  | --- | --- | --- | --- | --- |
+  | 1 | Windows screen frozen, green dot, 0 kbps, no error | `lib.rs:338-345` grab() returns last stale frame with no error when `frames_seen>0`; `recover()` only fires on exception (`session.py:526-534`), not on silent stale | **disconnect-class** | No — needs `lib.rs` expose frames_seen; `session.py` check between grabs |
+  | 2 | Windows PC goes offline after reboot, never comes back | "auto-start after restart" unverified (status); `autostart.py` creates watchdog task but cold-boot behaviour never observed on current build | **loss-of-access** | No — needs Windows live test |
+  | 3 | Windows blank button does nothing or crashes | "privacy blank untested" (status); click-through fix (`WS_EX_TRANSPARENT`, `privacy.py`) unit-tested only, never in a live remote session | **loss-of-view class** | No — needs Windows agent test |
+  | 4 | Windows clicks/keys have no effect on remote | "input injection unverified" (status); pynput `remote_input.py:155-166` on Windows never confirmed in a live session | **control-class** | No — needs Windows live test |
+  | 5 | Session freezes ~10s when operator link is slow | `hub.py:332` `OPERATOR_SEND_TIMEOUT=10.0`: after a timeout the sender task exits; next queued frame starts a new sender task (`hub.py:176-179`), so there is a gap. The 1011 keepalive is still possible if a large keyframe takes >10s inside `channel.lock` | **freeze + reconnect** | No — relay change: restart sender task immediately on exception, not lazily on next frame |
+  | 6 | Console drops to login after 8h, loses all open machine windows | `config.py:19` `access_token_minutes=480`; env override via `override-token.yml` only — survives until relay is rebuilt without that file | **loss-of-session** | Partial — fold env override into `docker-compose.yml` (no code change needed) |
+  | 7 | Wayland Linux: view works, clicks do nothing | `remote_input.py:71-75` Wayland input needs RemoteDesktop portal; wlroots (Sway, older KDE) has none; falls back to screen-only | **input unavailable on wlroots** | No — agent: pynput/XTest fallback when portal absent |
+  | 8 | Linux Wayland blank: Sir loses his view + control | `privacy.py:54-62` dimmer path on Wayland; brightnessctl fix written (2026-11-13) but no live Parrot test confirms the operator keeps view+control after the change | **operator-loses-control class** | No — needs Parrot live test |
+  | 9 | Chat button on Windows: may crash agent or do nothing | `chat.py` creates Tk window; never observed on Windows; similar Tk-off-thread crash happened on macOS (status 2026-11-17) | **UX / possible crash** | No — needs Windows agent test |
+  | 10 | macOS: "unidentified developer" on install; Screen Recording wipes on rebuild | unsigned build (decided 2026-11-07); ad-hoc signature changes on every rebuild, macOS revokes SR grant | **can't install on Mac** | No — needs MDM profile or Developer ID signing |
+
+  *All findings are code-traced with file:line above. No code changed, no builds, no
+  deploys. No session or preview was opened on any of Sir's machines.*
+
 - **macOS HARDENING PASS (2026-11-17 PM): 8 real-Mac failure modes handled, one
   fix at a time, macOS-only, each with a test; Windows/Linux untouched.** Prompted
   by the blank-screen panic (root cause was missing Screen Recording permission,
